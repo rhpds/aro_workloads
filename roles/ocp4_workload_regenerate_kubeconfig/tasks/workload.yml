@@ -59,3 +59,55 @@
   retries: 10
   delay: 10
   until: r_regenerate_kubeconfig_check is success
+
+- name: Replace the bastion user's kubeconfig
+  when: ocp4_workload_regenerate_kubeconfig_student_user | length > 0
+  block:
+  - name: Assert that a bastion host is available
+    ansible.builtin.assert:
+      that:
+      - groups['bastions'] | default([]) | length > 0
+      fail_msg: >-
+        ocp4_workload_regenerate_kubeconfig_student_user is set but the
+        inventory has no host in the bastions group.
+      quiet: true
+
+  - name: Create the bastion user's .kube directory
+    delegate_to: "{{ groups['bastions'][0] }}"
+    become: true
+    ansible.builtin.file:
+      path: "{{ ocp4_workload_regenerate_kubeconfig_student_home }}/.kube"
+      state: directory
+      owner: "{{ ocp4_workload_regenerate_kubeconfig_student_user }}"
+      mode: u=rwx,go=
+
+  - name: Copy the regenerated kubeconfig to the bastion user
+    delegate_to: "{{ groups['bastions'][0] }}"
+    become: true
+    ansible.builtin.copy:
+      src: "{{ ocp4_workload_regenerate_kubeconfig_path }}"
+      dest: "{{ ocp4_workload_regenerate_kubeconfig_student_home }}/.kube/config"
+      owner: "{{ ocp4_workload_regenerate_kubeconfig_student_user }}"
+      mode: u=rw,go=
+    no_log: true
+
+  # runuser (as root) avoids the unprivileged become_user temp-file
+  # permission problem on hosts without ACL support.
+  - name: Verify the bastion user can reach the API
+    delegate_to: "{{ groups['bastions'][0] }}"
+    become: true
+    ansible.builtin.command:
+      argv:
+      - runuser
+      - -u
+      - "{{ ocp4_workload_regenerate_kubeconfig_student_user }}"
+      - --
+      - env
+      - KUBECONFIG={{ ocp4_workload_regenerate_kubeconfig_student_home }}/.kube/config
+      - oc
+      - whoami
+    register: r_regenerate_kubeconfig_student_check
+    changed_when: false
+    retries: 10
+    delay: 10
+    until: r_regenerate_kubeconfig_student_check is success
