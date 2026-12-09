@@ -37,6 +37,36 @@ workloads:
 - agnosticd.core_workloads.ocp4_workload_openshift_gitops
 ----
 
+== Also fixing the bastion user's kubeconfig
+
+The installer (for ARO, `host_ocp4_aro_install`) also copies its initial
+`kube:admin` kubeconfig to the bastion user's home, for example
+`/home/student/.kube/config`. That token dies for the same reason as above,
+so `oc` in a lab terminal that SSHes to the bastion returns
+`error: You must be logged in to the server (Unauthorized)`.
+
+Set `ocp4_workload_regenerate_kubeconfig_student_user` to that Linux user and
+the workload also copies the regenerated kubeconfig there (owner set, mode
+`0600`) and verifies `oc whoami` succeeds as that user, so a broken login
+fails provisioning instead of reaching a student.
+
+[source,yaml]
+----
+ocp4_workload_regenerate_kubeconfig_student_user: "{{ bastion_student_user_name }}"
+----
+
+Notes:
+
+* Needs a host in the `bastions` inventory group. The verify step calls `oc` by
+  absolute path (`ocp4_workload_regenerate_kubeconfig_oc_path`, default
+  `<aro_client_install_dir>/oc`, which is `/usr/local/bin/oc`), because that
+  directory is not necessarily on root's `PATH`.
+* `oc whoami` reports the cluster-admin `ServiceAccount`, not a named user.
+  The ServiceAccount token does not expire, unlike an `oc login` token.
+* This gives the bastion user cluster-admin. Only enable it where that is
+  intended (for example a dedicated single-student lab cluster).
+* The variable is empty by default, which leaves the bastion untouched.
+
 == Requirements
 
 `openshift_cluster_admin_service_account_enable: true` must have run
@@ -46,4 +76,4 @@ publishes `openshift_cluster_admin_token`, `openshift_api_ca_cert` and
 `openshift_api_url` to `user_data`. The role asserts these are present and
 fails with a clear message if not.
 
-See `defaults/main.yml` for the KUBECONFIG path variable.
+See `defaults/main.yml` for the KUBECONFIG path and bastion user variables.
