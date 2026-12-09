@@ -57,7 +57,10 @@ ocp4_workload_regenerate_kubeconfig_student_user: "{{ bastion_student_user_name 
 
 Notes:
 
-* Needs a host in the `bastions` inventory group, with `oc` on the root `PATH`.
+* Needs a host in the `bastions` inventory group. The verify step calls `oc` by
+  absolute path (`ocp4_workload_regenerate_kubeconfig_oc_path`, default
+  `<aro_client_install_dir>/oc`, which is `/usr/local/bin/oc`), because that
+  directory is not necessarily on root's `PATH`.
 * `oc whoami` reports the cluster-admin `ServiceAccount`, not a named user.
   The ServiceAccount token does not expire, unlike an `oc login` token.
 * This gives the bastion user cluster-admin. Only enable it where that is

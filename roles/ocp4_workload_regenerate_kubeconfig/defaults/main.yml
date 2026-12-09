@@ -17,3 +17,9 @@ ocp4_workload_regenerate_kubeconfig_student_user: ""
 
 # Home directory of the user above.
 ocp4_workload_regenerate_kubeconfig_student_home: "/home/{{ ocp4_workload_regenerate_kubeconfig_student_user }}"
+
+# Path of the oc binary on the bastion, used to verify the user's login. The
+# ARO installer installs oc to aro_client_install_dir (default /usr/local/bin)
+# and calls it by absolute path, since that directory may not be on root's
+# PATH.
+ocp4_workload_regenerate_kubeconfig_oc_path: "{{ aro_client_install_dir | default('/usr/local/bin') }}/oc"

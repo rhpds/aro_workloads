@@ -104,7 +104,7 @@
       - --
       - env
       - KUBECONFIG={{ ocp4_workload_regenerate_kubeconfig_student_home }}/.kube/config
-      - oc
+      - "{{ ocp4_workload_regenerate_kubeconfig_oc_path }}"
       - whoami
     register: r_regenerate_kubeconfig_student_check
     changed_when: false
