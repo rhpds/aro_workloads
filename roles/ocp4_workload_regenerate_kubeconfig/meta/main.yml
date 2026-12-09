@@ -21,10 +21,11 @@ galaxy_info:
 
     Requires openshift_cluster_admin_service_account_enable: true to have
     run earlier (agnosticd-v2 openshift_cluster_admin_service_account
-    role), which publishes openshift_cluster_admin_token,
-    openshift_api_ca_cert and openshift_api_url to user_data.
+    role), which publishes openshift_cluster_admin_token and
+    openshift_api_ca_cert to user_data. openshift_api_url must also already
+    be in user_data (published by the cluster installation step).
   license: MIT
-  min_ansible_version: "2.9"
+  min_ansible_version: "2.16"
   platforms: []
   galaxy_tags:
   - ocp

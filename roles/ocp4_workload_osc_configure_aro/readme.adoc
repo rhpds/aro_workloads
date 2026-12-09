@@ -1,24 +1,310 @@
 = ocp4_workload_osc_configure_aro - Install OpenShift sandboxed containers (plain `kata`) on ARO
 
-Installs the OpenShift sandboxed containers (OSC) operator and configures a
-plain `kata` `RuntimeClass` via a `KataConfig` with `enablePeerPods: false`.
+== Role overview
 
-This role is intentionally minimal and is **not** a port of the v1-only
-`redhat-cop/agnosticd` role of the same name. It does not:
+Installs the OpenShift sandboxed containers (OSC) operator and configures a
+plain `kata` `RuntimeClass` via a `KataConfig` with `enablePeerPods: false`,
+on an Azure Red Hat OpenShift (ARO) cluster.
+
+* Tasks: link:./tasks/workload.yml[workload.yml] - Installs the operator, labels worker node(s), creates the `KataConfig` and waits for the `kata-oc` MachineConfigPool and the `kata` RuntimeClass
+* Tasks: link:./tasks/remove_workload.yml[remove_workload.yml] - Deletes the `KataConfig` and removes the operator
+
+The provisioning infrastructure sets the variable `ACTION`. This role runs
+`workload.yml` for `provision` or `create` and `remove_workload.yml` for
+`destroy` or `remove`.
+
+=== Scope: what this role configures and what it does not
+
+This role is intentionally minimal and is *not* a port of the v1-only
+`redhat-cop/agnosticd` role of the same name. It exists for labs and demos that
+only need hardware-isolated `kata` sandboxes (for example the agent-sandbox
+workshop, which only uses `runtimeClassName: kata`).
+
+Only plain `kata` is configured. The `KataConfig` is created with
+`enablePeerPods: false`: *no peer pods and no `kata-remote`*.
+
+Compared with the v1 role, this role does not:
 
 * enable peer pods / `kata-remote`
 * create any Azure networking (NAT gateway, public IP)
 * call the `az` CLI or authenticate against Azure
-* download or install a kata-containers RPM hotfix
-* reboot any node
+* download or install a kata-containers RPM hotfix (the v1 role could download one, including from Google Drive)
+* perform any explicit node reboot of its own. The v1 role rebooted the kata worker node itself after installing the RPM hotfix; this role has no such step.
 
-It exists for labs/demos that only need hardware-isolated `kata` sandboxes
-(for example, the agent-sandbox workshop), where the above are unnecessary
-overhead and risk (unauthenticated Google Drive download, non-idempotent
-`az network` calls, node reboot, ongoing NAT gateway cost).
+*Nodes do still reboot.* Creating the `KataConfig` makes the OSC operator create
+MachineConfigs and a `kata-oc` MachineConfigPool, and the labelled worker
+node(s) are rolled (and reboot) as that pool is updated. That is done by the
+cluster's Machine Config Operator, not by an explicit task in this role, and the
+role waits for it to finish (see <<_timing_and_wait_timeouts>>). Plan for workloads
+on the labelled node(s) being disrupted while they roll.
 
-Every task uses `kubernetes.core.k8s` / `kubernetes.core.k8s_info`; none
-shell out to `oc` or `az`, so the role is idempotent on re-run without any
-`changed_when` overrides.
+Every task uses `kubernetes.core.k8s` / `kubernetes.core.k8s_info` (directly or
+through the AgnosticD v2 `install_operator` role); none shell out to `oc` or
+`az`, so no `changed_when` overrides are needed.
 
-See `defaults/main.yml` for all variables.
+== Requirements
+
+=== Collections and roles
+
+* `kubernetes.core` - used for every cluster interaction.
+* The AgnosticD v2 `install_operator` role (`ansible/roles/install_operator` in agnosticd-v2), included by plain role name. It must be resolvable by the playbook run, as it is in a normal AgnosticD v2 deployment.
+* ansible-core 2.16 or newer (see `meta/runtime.yml` in the collection root).
+
+=== Cluster and environment
+
+* A running ARO cluster, reachable through the `KUBECONFIG` the `workloads:` loop exports, with cluster-admin access.
+* At least one node carrying the label `node-role.kubernetes.io/worker`. The role asserts this.
+* The `redhat-operators` catalog (in `openshift-marketplace`) must provide `sandboxed-containers-operator`, unless you enable a catalog snapshot (see below).
+* If `ocp4_workload_osc_configure_aro_use_catalog_snapshot` is enabled, the snapshot image tag must be set and the image must be pullable from the cluster.
+* No bastion is needed: the role has no `delegate_to` and runs on the machine executing the `workloads:` loop.
+* The role does not check that the selected worker node(s) can actually run Kata VMs (for example whether their VM size supports the required virtualization). Confirm that for your node sizes before relying on it.
+
+=== Other workloads
+
+* If the cluster's kubeconfig is a `kubeadmin` OAuth login (typical for ARO), run `agnosticd.aro_workloads.ocp4_workload_regenerate_kubeconfig` first, particularly if anything in the same run removes `kubeadmin`. This role can run for many minutes, so a KUBECONFIG that stops working part-way through would fail it late.
+
+== Variables
+
+All variables are prefixed with `ocp4_workload_osc_configure_aro_`.
+See link:./defaults/main.yml[defaults/main.yml] for the source of truth.
+
+=== Operator install
+
+[cols="2,2,1,4"]
+|===
+| Variable | Default | Type | Description
+
+| `ocp4_workload_osc_configure_aro_namespace`
+| `openshift-sandboxed-containers-operator`
+| string
+| Namespace the operator is installed into. Created (with an OperatorGroup that targets only this namespace) by `install_operator`. It is also the namespace for the optional catalog snapshot `CatalogSource`, and it is deleted again on removal.
+
+| `ocp4_workload_osc_configure_aro_channel`
+| `stable`
+| string
+| OLM subscription channel for the operator.
+
+| `ocp4_workload_osc_configure_aro_automatic_install_plan_approval`
+| `true`
+| bool
+| Automatic (`true`) or manual (`false`) InstallPlan approval. `install_operator` approves the InstallPlan itself when it requires approval. Must be `false` when `ocp4_workload_osc_configure_aro_starting_csv` is set.
+
+| `ocp4_workload_osc_configure_aro_starting_csv`
+| `""` (latest in channel)
+| string
+| ClusterServiceVersion to start from. When set, `install_operator` requires `ocp4_workload_osc_configure_aro_automatic_install_plan_approval: false`. Mainly useful together with a catalog snapshot.
+
+| `ocp4_workload_osc_configure_aro_use_catalog_snapshot`
+| `false`
+| bool
+| Create a custom `CatalogSource` from a catalog snapshot image and subscribe from it, instead of using the `redhat-operators` catalog.
+
+| `ocp4_workload_osc_configure_aro_catalogsource_name`
+| `""`
+| string
+| Name of the snapshot `CatalogSource`. Only used when the catalog snapshot is enabled. When empty, `install_operator` uses `sandboxed-containers-operator-catalogsource`.
+
+| `ocp4_workload_osc_configure_aro_catalog_snapshot_image`
+| `quay.io/rhpds/olm_snapshot_redhat_catalog`
+| string
+| Catalog snapshot image repository. Only used when the catalog snapshot is enabled.
+
+| `ocp4_workload_osc_configure_aro_catalog_snapshot_image_tag`
+| `""`
+| string
+| Catalog snapshot image tag. Only used when the catalog snapshot is enabled. The empty default is not usable in that case: the `CatalogSource` image is built as `<image>:<tag>`, so set a tag.
+
+| `ocp4_workload_osc_configure_aro_operator_wait_timeout`
+| `600`
+| int (seconds)
+| How long to wait for the operator's `controller-manager` Deployment to have a ready replica. See <<_timing_and_wait_timeouts>>.
+|===
+
+=== KataConfig and wait timeouts
+
+[cols="2,2,1,4"]
+|===
+| Variable | Default | Type | Description
+
+| `ocp4_workload_osc_configure_aro_kata_worker_label`
+| `workerType=kataWorker`
+| string (`key=value`)
+| Label applied to the worker node(s) selected for the `kata-oc` MachineConfigPool, and used as the `KataConfig`'s `kataConfigPoolSelector` `matchLabels`. Must contain exactly one `=` separating key and value; the role splits on it.
+
+| `ocp4_workload_osc_configure_aro_kataconfig_name`
+| `example-kataconfig`
+| string
+| Name of the `KataConfig` resource created (and deleted on removal).
+
+| `ocp4_workload_osc_configure_aro_kata_worker_count`
+| `1`
+| int
+| Number of worker nodes to label for the `kata-oc` pool. The first N nodes returned for the `node-role.kubernetes.io/worker` label are labelled. Set higher than 1 for warm pools that need to schedule kata sandboxes across multiple nodes. Every labelled node reboots as the pool rolls, one node at a time, so this directly scales the total time (see <<_timing_and_wait_timeouts>>). The value is not validated; if it is larger than the number of workers, all workers are labelled.
+
+| `ocp4_workload_osc_configure_aro_mcp_wait_timeout`
+| `1800`
+| int (seconds)
+| How long to wait for the `kata-oc` MachineConfigPool to finish rolling. This is the timeout that scales with the number of labelled nodes.
+
+| `ocp4_workload_osc_configure_aro_runtimeclass_wait_timeout`
+| `1200`
+| int (seconds)
+| How long to wait for the `kata` RuntimeClass to exist, after the MachineConfigPool wait has succeeded.
+|===
+
+=== Variables the role reads but does not define
+
+[cols="2,4"]
+|===
+| Variable | Source and use
+
+| `ACTION`
+| Set by the provisioning infrastructure. Selects `workload.yml` (`provision`/`create`) or `remove_workload.yml` (`destroy`/`remove`).
+|===
+
+== Example usage
+
+Defaults (one kata worker node, operator from the `redhat-operators` catalog):
+
+[source,yaml]
+----
+workloads:
+- agnosticd.aro_workloads.ocp4_workload_regenerate_kubeconfig
+- agnosticd.aro_workloads.ocp4_workload_osc_configure_aro
+----
+
+Three kata worker nodes, with the MachineConfigPool timeout raised to match:
+
+[source,yaml]
+----
+ocp4_workload_osc_configure_aro_kata_worker_count: 3
+ocp4_workload_osc_configure_aro_mcp_wait_timeout: 3600
+
+workloads:
+- agnosticd.aro_workloads.ocp4_workload_regenerate_kubeconfig
+- agnosticd.aro_workloads.ocp4_workload_osc_configure_aro
+----
+
+Pinned operator version from a catalog snapshot (the tag shown is a placeholder
+for a real snapshot tag):
+
+[source,yaml]
+----
+ocp4_workload_osc_configure_aro_use_catalog_snapshot: true
+ocp4_workload_osc_configure_aro_catalog_snapshot_image_tag: "<snapshot tag>"
+ocp4_workload_osc_configure_aro_starting_csv: "<csv name>"
+ocp4_workload_osc_configure_aro_automatic_install_plan_approval: false
+----
+
+== What this role does
+
+=== On provision
+
+. *Install the operator.* Includes `install_operator` for `sandboxed-containers-operator` from the `redhat-operators` catalog (or from the catalog snapshot, if enabled), in `ocp4_workload_osc_configure_aro_namespace`, on `ocp4_workload_osc_configure_aro_channel`. Then waits for the `controller-manager` Deployment in that namespace to have at least one ready replica (polls every 25 seconds).
+. *Label worker node(s).* Splits `ocp4_workload_osc_configure_aro_kata_worker_label` into key and value, lists nodes labelled `node-role.kubernetes.io/worker`, asserts there is at least one, and patches the label onto the first `ocp4_workload_osc_configure_aro_kata_worker_count` of them.
+. *Create the `KataConfig`.* Creates `kataconfiguration.openshift.io/v1` `KataConfig` named `ocp4_workload_osc_configure_aro_kataconfig_name` with `enablePeerPods: false` and `kataConfigPoolSelector.matchLabels` set to the node label. The OSC operator reacts by creating MachineConfigs and the `kata-oc` MachineConfigPool; the labelled node(s) reboot as the pool rolls.
+. *Wait for the `kata-oc` MachineConfigPool.* Polls (every 30 seconds) until the pool reports `Updated=True`, `Updating=False` and `Degraded=False`.
+. *Wait for the `kata` RuntimeClass.* Polls (every 60 seconds) until the `kata` `RuntimeClass` (`node.k8s.io/v1`) exists.
+
+== Removal behaviour
+
+On `destroy`/`remove`, `remove_workload.yml`:
+
+. Deletes the `KataConfig` named `ocp4_workload_osc_configure_aro_kataconfig_name`.
+. Runs `install_operator` with `install_operator_action: remove`, which deletes the ClusterServiceVersion, Subscription and InstallPlan, the `CatalogSource` (looked up by `install_operator`'s default name, in the operator namespace), the OperatorGroup and the operator namespace (`ocp4_workload_osc_configure_aro_namespace`), removes the operator label from CRDs and deletes the OLM `Operator` object.
+. Prints `OSC configure workload removed`.
+
+Things removal does *not* do:
+
+* It does not wait for the `KataConfig` deletion to complete, and does not wait for the `kata-oc` MachineConfigPool or for any node to finish updating.
+* It does not remove the `ocp4_workload_osc_configure_aro_kata_worker_label` label from the node(s).
+
+Removal on a live cluster has not been verified for this documentation, in
+particular what happens to the MachineConfigs and node(s) when the operator is
+removed immediately after the `KataConfig` delete. Treat it with care outside a
+throwaway cluster.
+
+== Idempotency, timing and caveats
+
+=== Idempotency
+
+All steps are declarative (`kubernetes.core.k8s` with `state: present` or `patched`, and read-only `k8s_info` waits), so re-running the role against a cluster it has already configured is expected to converge without changes. Re-running after a timeout is the normal way to continue waiting. Note that raising `ocp4_workload_osc_configure_aro_kata_worker_count` on a re-run labels additional nodes, which then roll; lowering it does not remove labels from nodes that already have one.
+
+[#_timing_and_wait_timeouts]
+=== Timing and wait timeouts
+
+The role has three wait loops. Each timeout is in seconds and is converted to a
+retry count as `ceil(timeout / delay)`, so the effective wait is approximately
+the timeout, rounded up to a multiple of the polling delay.
+
+[cols="3,1,1,3"]
+|===
+| Variable | Default | Poll delay | Waits for
+
+| `ocp4_workload_osc_configure_aro_operator_wait_timeout`
+| `600`
+| 25 s
+| `controller-manager` Deployment has a ready replica. Independent of node count.
+
+| `ocp4_workload_osc_configure_aro_mcp_wait_timeout`
+| `1800`
+| 30 s
+| `kata-oc` MachineConfigPool `Updated=True`, `Updating=False`, `Degraded=False`. *Scales with `ocp4_workload_osc_configure_aro_kata_worker_count`.*
+
+| `ocp4_workload_osc_configure_aro_runtimeclass_wait_timeout`
+| `1200`
+| 60 s
+| `kata` RuntimeClass exists. Only starts after the MachineConfigPool wait has succeeded; the code does not tie it to node count.
+|===
+
+How this relates to node count: each labelled node reboots as the `kata-oc`
+pool rolls, and the pool updates nodes one at a time. A single live run on ARO
+4.21.22 observed roughly *7 minutes per node*. That is one observation, not a
+guarantee; node size, region and cluster state will change it. As a rule of
+thumb derived from it, size the MachineConfigPool timeout as
+
+----
+mcp_wait_timeout  >=  kata_worker_count x (time per node) + margin
+----
+
+At about 7 minutes per node the default of 1800 seconds covers up to about 3
+nodes comfortably, and 4 nodes is already tight. Raise
+`ocp4_workload_osc_configure_aro_mcp_wait_timeout` when you raise
+`ocp4_workload_osc_configure_aro_kata_worker_count`. The whole role runs
+inside the Ansible job's own timeout (for example the AgnosticV/Babylon
+provision timeout), which must also be large enough; this role does not manage
+that.
+
+=== Caveats
+
+* *Support policy (inference, please verify).* Creating the `KataConfig` causes the OSC operator to create custom MachineConfigs and a MachineConfigPool. Azure's link:https://learn.microsoft.com/en-us/azure/openshift/support-policies-v4[ARO support policy] discourages creating custom MachineConfigs unless explicitly supported. We have not confirmed whether OSC is covered by that statement. This is an inference to be aware of, not a ruling; check with Microsoft/Red Hat before using this on a cluster that needs a supported configuration.
+* *Plain kata only.* Peer pods / `kata-remote` are not configured and the role has no variables for them.
+* *Node disruption.* Labelled node(s) reboot during the run. Workloads scheduled to them are disrupted while they roll.
+* *Node selection.* Nodes are chosen as the first N entries returned by the API for the worker label. The role does not rank or spread them (for example across zones).
+* *Namespace deletion on removal.* The operator namespace is deleted on removal, together with anything else in it.
+
+== Troubleshooting
+
+`No nodes found with label node-role.kubernetes.io/worker`::
+The assertion before labelling failed. Check `oc get nodes -l node-role.kubernetes.io/worker` with the same KUBECONFIG the workload uses.
+
+Timeout waiting for the `controller-manager` Deployment::
+The operator did not become ready within `ocp4_workload_osc_configure_aro_operator_wait_timeout`. Inspect the Subscription, InstallPlan and ClusterServiceVersion in `ocp4_workload_osc_configure_aro_namespace`, and confirm the package is available from the catalog in use.
+
+`Install plan automatic approval must be set to false when using a starting CSV.`::
+Message from `install_operator`. `ocp4_workload_osc_configure_aro_starting_csv` is set while `ocp4_workload_osc_configure_aro_automatic_install_plan_approval` is `true`. Set it to `false`.
+
+Operator never installs when the catalog snapshot is enabled::
+`ocp4_workload_osc_configure_aro_catalog_snapshot_image_tag` defaults to empty, which produces an invalid image reference (`<image>:`). Set a tag that exists in the snapshot repository, and check the `CatalogSource` in the operator namespace is healthy.
+
+Templating or index error at the `Set kata worker label fact` task::
+`ocp4_workload_osc_configure_aro_kata_worker_label` is not in `key=value` form (no `=`). Use for example `workerType=kataWorker`.
+
+Timeout waiting for the `kata-oc` MachineConfigPool::
+Either the pool is still rolling (more labelled nodes than the timeout allows for; raise `ocp4_workload_osc_configure_aro_mcp_wait_timeout`, see <<_timing_and_wait_timeouts>>) or it is stuck or `Degraded`. Look at `oc get mcp kata-oc`, `oc describe mcp kata-oc`, `oc get nodes` and the `KataConfig` status (`oc get kataconfig <name> -o yaml`). Re-running the role is safe and resumes waiting.
+
+Timeout waiting for the `kata` RuntimeClass::
+The MachineConfigPool finished but the `kata` `RuntimeClass` did not appear within `ocp4_workload_osc_configure_aro_runtimeclass_wait_timeout`. Check the `KataConfig` status and the operator logs in `ocp4_workload_osc_configure_aro_namespace`.
+
+Fewer nodes labelled than expected::
+`ocp4_workload_osc_configure_aro_kata_worker_count` is larger than the number of nodes with the worker label; the role labels every worker it finds and does not fail.

@@ -8,11 +8,13 @@ galaxy_info:
 
     This is intentionally minimal: it does not enable peer pods / kata-remote,
     does not touch Azure networking, does not require the `az` CLI, and does
-    not install a kata-containers RPM hotfix or reboot any node. It exists to
+    not install a kata-containers RPM hotfix. It performs no explicit node
+    reboot of its own, but the labelled worker node(s) do reboot as the
+    kata-oc MachineConfigPool created by the OSC operator rolls. It exists to
     support demos/labs (such as the agent-sandbox workshop) that only need a
     plain `kata` RuntimeClass for Kata VM isolation.
   license: MIT
-  min_ansible_version: "2.9"
+  min_ansible_version: "2.16"
   platforms: []
   galaxy_tags:
   - ocp
