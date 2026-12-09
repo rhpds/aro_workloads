@@ -1,10 +1,20 @@
 = ocp4_workload_regenerate_kubeconfig - Switch the shared KUBECONFIG to a stable identity
 
+== Role overview
+
 Rewrites the on-disk KUBECONFIG file used by every workload in the
 `workloads:` loop so that it authenticates with a cluster-admin
 `ServiceAccount` token instead of the initial `kube:admin` OAuth session.
+Optionally also replaces the `~/.kube/config` of a Linux user on the bastion.
 
-== Why this is needed
+* Tasks: link:./tasks/workload.yml[workload.yml] - Regenerates the KUBECONFIG (and optionally the bastion user's kubeconfig)
+* Tasks: link:./tasks/remove_workload.yml[remove_workload.yml] - Does nothing
+
+The provisioning infrastructure sets the variable `ACTION`. This role runs
+`workload.yml` for `provision` or `create` and `remove_workload.yml` for
+`destroy` or `remove`.
+
+=== Why this is needed
 
 On installation methods that derive their first kubeconfig from a
 `kubeadmin` username/password OAuth login rather than a client certificate
@@ -21,11 +31,89 @@ Self-managed OpenShift (IPI) never hits this: its kubeconfig uses a client
 certificate for `system:admin`, which is completely independent of the
 OAuth/kubeadmin subsystem.
 
-== Usage
+== Requirements
 
-Place this workload immediately after whichever workload creates the
-long-lived identity and before anything that removes kubeadmin, for
-example:
+=== Collections and roles
+
+* `agnosticd.core` - provides the `agnosticd.core.agnosticd_user_data` lookup used to read the identity (shipped with AgnosticD v2).
+* `kubernetes.core` - `kubernetes.core.k8s_info` is used to verify the regenerated kubeconfig.
+
+=== AgnosticD v2 settings and earlier steps
+
+* `openshift_cluster_admin_service_account_enable: true` must be set. It defaults to `false` in the `openshift-cluster` config.
+* The AgnosticD v2 `openshift_cluster_admin_service_account` role then runs from `post_software.yml` (step 005.2), _before_ the `workloads:` loop (step 005.3). It creates the cluster-admin `ServiceAccount` and publishes `openshift_cluster_admin_token` and `openshift_api_ca_cert` to `user_data`.
+* `openshift_api_url` must also already be in `user_data`, published by the cluster installation step. This role does not set it; it only asserts it is present.
+* No workload creates the ServiceAccount identity, so there is nothing to place this role "after". The only ordering requirement is that it runs before any workload that removes `kubeadmin`.
+
+The role asserts that all three values are present in `user_data` and fails with
+a message pointing at `openshift_cluster_admin_service_account_enable` if not.
+
+=== Other workloads
+
+Place this workload *before* anything that removes kubeadmin, for example
+`ocp4_workload_authentication` (default `ocp4_workload_authentication_remove_kubeadmin: true`)
+or its `_htpasswd`/`_rhsso` variants.
+
+=== Bastion
+
+* Not needed by default. The KUBECONFIG is rewritten on the machine running the `workloads:` loop (`localhost`).
+* Only if `ocp4_workload_regenerate_kubeconfig_student_user` is set: the inventory needs a host in the `bastions` group (the first host is used), privilege escalation (`become`) must work on it, the named Linux user must already exist, and `oc` must be installed at `ocp4_workload_regenerate_kubeconfig_oc_path`.
+
+== Variables
+
+All variables are prefixed with `ocp4_workload_regenerate_kubeconfig_`.
+See link:./defaults/main.yml[defaults/main.yml] for the source of truth.
+
+[cols="2,2,1,4"]
+|===
+| Variable | Default | Type | Description
+
+| `ocp4_workload_regenerate_kubeconfig_path`
+| `{{ hostvars.localhost.output_dir }}/{{ config }}_{{ guid }}_kubeconfig`
+| string (path)
+| Path of the KUBECONFIG file shared by every workload in the `workloads:` loop (the `openshift-cluster` `workloads.yml` exports it as `KUBECONFIG`). It is overwritten in place, with mode `0600`. Do not point it at anything else.
+
+| `ocp4_workload_regenerate_kubeconfig_student_user`
+| `""` (disabled)
+| string
+| Optional. Name of a Linux user on the bastion (for example the value of `bastion_student_user_name`) whose `~/.kube/config` should also be replaced with the regenerated kubeconfig. Empty leaves the bastion untouched. See <<_replacing_the_bastion_users_kubeconfig>>.
+
+| `ocp4_workload_regenerate_kubeconfig_student_home`
+| `/home/{{ ocp4_workload_regenerate_kubeconfig_student_user }}`
+| string (path)
+| Home directory of the user above. Only used when `ocp4_workload_regenerate_kubeconfig_student_user` is set. Override it if the user's home is not `/home/<user>`.
+
+| `ocp4_workload_regenerate_kubeconfig_oc_path`
+| `{{ aro_client_install_dir \| default('/usr/local/bin') }}/oc`
+| string (path)
+| Absolute path of the `oc` binary on the bastion, used to verify the user's login with `oc whoami`. The ARO installer installs `oc` into `aro_client_install_dir` (`/usr/local/bin` by default) and calls it by absolute path because that directory is not necessarily on root's `PATH`. Only used when `ocp4_workload_regenerate_kubeconfig_student_user` is set.
+|===
+
+=== Variables the role reads but does not define
+
+[cols="2,4"]
+|===
+| Variable | Source and use
+
+| `ACTION`
+| Set by the provisioning infrastructure. Selects `workload.yml` (`provision`/`create`) or `remove_workload.yml` (`destroy`/`remove`).
+
+| `hostvars.localhost.output_dir`, `config`, `guid`
+| AgnosticD v2 variables, used only to build the default of `ocp4_workload_regenerate_kubeconfig_path`.
+
+| `openshift_cluster_admin_token`, `openshift_api_ca_cert`, `openshift_api_url`
+| Read from `user_data` through the `agnosticd.core.agnosticd_user_data` lookup. See <<_requirements>>.
+
+| `aro_client_install_dir`
+| Optional. Only used in the default of `ocp4_workload_regenerate_kubeconfig_oc_path`; falls back to `/usr/local/bin`.
+
+| `groups['bastions']`
+| Ansible inventory group. The first host is used when `ocp4_workload_regenerate_kubeconfig_student_user` is set.
+|===
+
+== Example usage
+
+Place this workload first, before anything that removes kubeadmin:
 
 [source,yaml]
 ----
@@ -37,7 +125,35 @@ workloads:
 - agnosticd.core_workloads.ocp4_workload_openshift_gitops
 ----
 
-== Also fixing the bastion user's kubeconfig
+With the bastion user's kubeconfig replaced as well:
+
+[source,yaml]
+----
+openshift_cluster_admin_service_account_enable: true
+
+ocp4_workload_regenerate_kubeconfig_student_user: "{{ bastion_student_user_name }}"
+
+workloads:
+- agnosticd.aro_workloads.ocp4_workload_regenerate_kubeconfig
+- agnosticd.core_workloads.ocp4_workload_authentication
+----
+
+== What this role does
+
+=== On provision
+
+. Asserts that `openshift_cluster_admin_token`, `openshift_api_ca_cert` and `openshift_api_url` are present and non-empty in `user_data`.
+. Reads them into internal facts (`no_log`).
+. Writes a new KUBECONFIG to `ocp4_workload_regenerate_kubeconfig_path` (mode `0600`, `no_log`) with a single cluster, a single `cluster-admin` user that authenticates with the ServiceAccount bearer token, and the CA certificate embedded.
+. Verifies the new KUBECONFIG by reading the `default` Namespace with `kubernetes.core.k8s_info`, retrying up to 10 times at 10 second intervals.
+. If `ocp4_workload_regenerate_kubeconfig_student_user` is set (see below), replaces the bastion user's kubeconfig and verifies it.
+
+Because `workloads.yml` exports `KUBECONFIG` pointing at this same path,
+workloads that run after this role pick up the new identity without any other
+change.
+
+[#_replacing_the_bastion_users_kubeconfig]
+=== Replacing the bastion user's kubeconfig
 
 The installer (for ARO, `host_ocp4_aro_install`) also copies its initial
 `kube:admin` kubeconfig to the bastion user's home, for example
@@ -45,35 +161,53 @@ The installer (for ARO, `host_ocp4_aro_install`) also copies its initial
 so `oc` in a lab terminal that SSHes to the bastion returns
 `error: You must be logged in to the server (Unauthorized)`.
 
-Set `ocp4_workload_regenerate_kubeconfig_student_user` to that Linux user and
-the workload also copies the regenerated kubeconfig there (owner set, mode
-`0600`) and verifies `oc whoami` succeeds as that user, so a broken login
-fails provisioning instead of reaching a student.
+When `ocp4_workload_regenerate_kubeconfig_student_user` is set, after the
+steps above the role:
 
-[source,yaml]
-----
-ocp4_workload_regenerate_kubeconfig_student_user: "{{ bastion_student_user_name }}"
-----
+. Asserts that the inventory has at least one host in the `bastions` group.
+. On the first bastion (with `become`), creates `<student_home>/.kube` owned by the user, mode `0700`.
+. Copies the regenerated kubeconfig to `<student_home>/.kube/config`, owned by the user, mode `0600` (`no_log`).
+. Verifies the login by running `oc whoami` as that user (`runuser -u <user> -- env KUBECONFIG=... <oc_path> whoami`), retrying up to 10 times at 10 second intervals. A broken login therefore fails provisioning instead of reaching a student.
 
 Notes:
 
-* Needs a host in the `bastions` inventory group. The verify step calls `oc` by
-  absolute path (`ocp4_workload_regenerate_kubeconfig_oc_path`, default
-  `<aro_client_install_dir>/oc`, which is `/usr/local/bin/oc`), because that
-  directory is not necessarily on root's `PATH`.
-* `oc whoami` reports the cluster-admin `ServiceAccount`, not a named user.
-  The ServiceAccount token does not expire, unlike an `oc login` token.
-* This gives the bastion user cluster-admin. Only enable it where that is
-  intended (for example a dedicated single-student lab cluster).
-* The variable is empty by default, which leaves the bastion untouched.
+* `oc whoami` reports the cluster-admin `ServiceAccount`, not a named user. The ServiceAccount token is a `kubernetes.io/service-account-token` Secret and, unlike an `oc login` token, does not expire.
+* This gives the bastion user cluster-admin. Only enable it where that is intended (for example a dedicated single-student lab cluster).
+* The verify step calls `oc` by absolute path (`ocp4_workload_regenerate_kubeconfig_oc_path`) because that directory is not necessarily on root's `PATH`.
 
-== Requirements
+== Removal behaviour
 
-`openshift_cluster_admin_service_account_enable: true` must have run
-earlier (the agnosticd-v2 `openshift_cluster_admin_service_account` role,
-invoked from `post_software.yml` before the `workloads:` loop), which
-publishes `openshift_cluster_admin_token`, `openshift_api_ca_cert` and
-`openshift_api_url` to `user_data`. The role asserts these are present and
-fails with a clear message if not.
+`remove_workload.yml` does nothing apart from printing a debug message
+(`ocp4_workload_regenerate_kubeconfig has nothing to remove`). The
+regenerated KUBECONFIG and any bastion user's `~/.kube/config` are left as they
+are.
 
-See `defaults/main.yml` for the KUBECONFIG path and bastion user variables.
+== Idempotency, timing and caveats
+
+* *Idempotent.* Re-running rewrites the same content (the ServiceAccount token is stable), so the file copies report no change when the identity has not changed. The verification tasks only read from the cluster, and the bastion `oc whoami` check is marked `changed_when: false`.
+* *Timing.* The role is quick: it only writes files and makes read calls. The two verification tasks retry for roughly 100 seconds at most each (10 retries, 10 second delay) if the API is not yet reachable.
+* *No backup.* The original KUBECONFIG content (the `kube:admin` session) is overwritten in place and not saved elsewhere. The same applies to the bastion user's `~/.kube/config`.
+* *Secrets.* The file contains a long-lived cluster-admin token. It is written with mode `0600`, and the tasks that handle the token run with `no_log: true`, so a failure in those tasks shows a censored message.
+* *Ordering matters.* If this role runs after a workload has already removed `kubeadmin`, the existing KUBECONFIG is already invalid and earlier workloads will already have failed with `401 Unauthorized`.
+* *Privilege.* With `ocp4_workload_regenerate_kubeconfig_student_user` set, that bastion user becomes cluster-admin.
+* *Scope.* Designed for installation methods whose first kubeconfig is a kubeadmin OAuth login (ARO). It is not needed on self-managed OpenShift (IPI). The role does not check the installation method itself.
+
+== Troubleshooting
+
+`openshift_cluster_admin_token / openshift_api_ca_cert / openshift_api_url were not found in user_data`::
+The assertion at the start of `workload.yml` failed. Set `openshift_cluster_admin_service_account_enable: true` (it defaults to `false`) and make sure the `openshift_cluster_admin_service_account` role ran earlier in the same deployment. Running only the `workloads:` step against a cluster whose earlier steps never published these values will also trigger this.
+
+`Verify the regenerated KUBECONFIG can reach the API` fails after 10 retries::
+The new KUBECONFIG could not read the `default` Namespace. Check that the API URL in `user_data` is reachable from the machine running the workload, and that the token and CA in `user_data` belong to the same cluster. The task output is hidden for the token-handling tasks (`no_log`), so inspect the file at `ocp4_workload_regenerate_kubeconfig_path` directly (it contains a secret).
+
+Later workloads fail with `401 Unauthorized` right after `kubeadmin` is removed::
+This role did not run before the workload that removes `kubeadmin`, or it is missing from `workloads:`. Move it to the top of the list.
+
+`ocp4_workload_regenerate_kubeconfig_student_user is set but the inventory has no host in the bastions group`::
+The bastion assertion failed. Either unset the variable or run against an inventory that has a `bastions` group.
+
+Bastion user verification (`oc whoami`) fails::
+Check that the user exists (the `.kube` directory task sets its owner), that `ocp4_workload_regenerate_kubeconfig_student_home` matches the user's real home directory, and that `oc` exists at `ocp4_workload_regenerate_kubeconfig_oc_path`. If you changed `aro_client_install_dir` for the ARO installer, the default follows it; otherwise set `ocp4_workload_regenerate_kubeconfig_oc_path` explicitly.
+
+`oc` in the lab terminal still reports `Unauthorized` after provisioning::
+`ocp4_workload_regenerate_kubeconfig_student_user` was left empty (the default), so the bastion user's kubeconfig still holds the `kube:admin` token. Set it to the Linux user the lab terminal logs in as.
